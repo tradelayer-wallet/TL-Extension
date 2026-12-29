@@ -18,6 +18,7 @@ pub mod ops;
 mod abi {
     use crate::ops;
     use tl_wallet_core::vault::{Random, StoreError, VaultError, VaultStore};
+    use zeroize::Zeroize;
 
     #[link(wasm_import_module = "tlx")]
     extern "C" {
@@ -152,7 +153,7 @@ mod abi {
             return;
         }
         let mut b = Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len));
-        b.fill(0);
+        b.as_mut().zeroize();
         drop(b);
     }
 
@@ -168,11 +169,15 @@ mod abi {
         }
         let request = core::slice::from_raw_parts_mut(ptr, len);
         let mut response = ops::handle(HostStore, HostRandom, request);
-        request.fill(0);
+        request.zeroize();
+        if response.len() > MAX_ALLOC {
+            response.zeroize();
+            return core::ptr::null_mut();
+        }
         let mut framed = Vec::with_capacity(4 + response.len());
         framed.extend_from_slice(&(response.len() as u32).to_le_bytes());
         framed.extend_from_slice(&response);
-        response.fill(0);
+        response.zeroize();
         Box::into_raw(framed.into_boxed_slice()) as *mut u8
     }
 }

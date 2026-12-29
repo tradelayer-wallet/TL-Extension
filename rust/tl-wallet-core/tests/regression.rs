@@ -490,3 +490,299 @@ fn r12_op_return_payload_is_bounded() {
     r.payload = Some(&[]);
     assert_eq!(build_payment(&a, &r).unwrap().outputs.len(), 2);
 }
+
+// R13: BIP-174 fee/amount spoofing via witness_utxo on legacy inputs, conflicting
+// non_witness_utxo/witness_utxo, and duplicate inputs in PSBT summary.
+#[test]
+fn r13_psbt_prevout_rejects_legacy_witness_utxo_and_mismatched_utxos() {
+    use tl_wallet_core::tx::presented;
+
+    let a = account(Network::DogeTest);
+    let to = stranger(Network::DogeTest);
+    let u = utxo_for(&a, 1, 0, 400_000_000);
+    let plan = build_payment(
+        &a,
+        &PaymentRequest {
+            to: &to,
+            amount: Sats(200_000_000),
+            utxos: &[u.clone()],
+            fee: FeePolicy::Fixed(Sats(1_000_000)),
+            max_fee: Sats(1_000_000),
+            payload: None,
+        },
+    )
+    .unwrap();
+
+    // Legacy P2PKH input with only witness_utxo (no non_witness_utxo) must be refused.
+    let mut legacy_witness_only = plan.psbt.clone();
+    legacy_witness_only.inputs[0].non_witness_utxo = None;
+    legacy_witness_only.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(400_000_000),
+        script_pubkey: a.receive_address().script_pubkey().to_owned(),
+    });
+    assert_eq!(
+        presented(&legacy_witness_only).unwrap_err(),
+        Error::InvalidPsbt("non-segwit input requires non_witness_utxo")
+    );
+    let sum = summarize_psbt(&legacy_witness_only, Network::DogeTest, &[]).unwrap();
+    assert_eq!(sum.total_in, None);
+    assert_eq!(sum.fee, None);
+
+    // Conflicting non_witness_utxo and witness_utxo on the same input must be refused.
+    let mut mismatch = plan.psbt.clone();
+    mismatch.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(999_999_999),
+        script_pubkey: a.receive_address().script_pubkey().to_owned(),
+    });
+    assert_eq!(
+        presented(&mismatch).unwrap_err(),
+        Error::InvalidPsbt("witness_utxo does not match non_witness_utxo")
+    );
+
+    // Matching non_witness_utxo and witness_utxo is accepted.
+    let mut matching = plan.psbt.clone();
+    matching.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(400_000_000),
+        script_pubkey: a.receive_address().script_pubkey().to_owned(),
+    });
+    assert!(presented(&matching).is_ok());
+
+    // Duplicate inputs in summarize_psbt must be rejected rather than double-counting value.
+    let segwit_a = account(Network::LtcTest);
+    let segwit_to = stranger(Network::LtcTest);
+    let segwit_utxo = utxo_for(&segwit_a, 3, 0, 100_000);
+    let mut dup_tx = build_payment(&segwit_a, &req(&segwit_to, 30_000, &[segwit_utxo]))
+        .unwrap()
+        .psbt
+        .unsigned_tx;
+    let first_in = dup_tx.input[0].clone();
+    dup_tx.input.push(first_in);
+    let mut dup_psbt = bitcoin::psbt::Psbt::from_unsigned_tx(dup_tx).unwrap();
+    let wutxo = bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(100_000),
+        script_pubkey: segwit_a.receive_address().script_pubkey().to_owned(),
+    };
+    dup_psbt.inputs[0].witness_utxo = Some(wutxo.clone());
+    dup_psbt.inputs[1].witness_utxo = Some(wutxo);
+    assert_eq!(
+        summarize_psbt(&dup_psbt, Network::LtcTest, &[]).unwrap_err(),
+        Error::InvalidPsbt("duplicate input")
+    );
+}
+
+// R14: finalize_input must enforce script/pubkey bindings and reject duplicate multisig keys.
+#[test]
+fn r14_finalize_enforces_script_and_pubkey_bindings_and_unique_multisig_keys() {
+    use tl_wallet_core::capability::{InputRef, OutputRef};
+    use tl_wallet_core::tx::SignOptions;
+
+    let a = account(Network::LtcTest);
+    let b = account_b(Network::LtcTest);
+    let dest = stranger(Network::LtcTest);
+    let pk_a = bitcoin::PublicKey::from_slice(&hex(&a.info().unwrap().public_key_hex)).unwrap();
+    let pk_b = bitcoin::PublicKey::from_slice(&hex(&b.info().unwrap().public_key_hex)).unwrap();
+
+    // 1) Duplicate pubkey in P2WSH 2-of-2 multisig (OP_2 <pkA> <pkA> OP_2 OP_CHECKMULTISIG)
+    // must be rejected both during signing and during finalization.
+    let dup_ws = bitcoin::script::Builder::new()
+        .push_int(2)
+        .push_key(&pk_a)
+        .push_key(&pk_a)
+        .push_int(2)
+        .push_opcode(bitcoin::opcodes::all::OP_CHECKMULTISIG)
+        .into_script();
+    let dup_spk = bitcoin::ScriptBuf::new_p2wsh(&dup_ws.wscript_hash());
+    let tx_dup = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: txid(11),
+                vout: 0,
+            },
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(40_000),
+            script_pubkey: dest.script_pubkey().to_owned(),
+        }],
+    };
+    let mut psbt_dup = bitcoin::psbt::Psbt::from_unsigned_tx(tx_dup).unwrap();
+    psbt_dup.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(50_000),
+        script_pubkey: dup_spk,
+    });
+    psbt_dup.inputs[0].witness_script = Some(dup_ws);
+    let cap_dup = SigningCapability::for_transaction(
+        origin(),
+        a.id(),
+        100,
+        vec![InputRef {
+            outpoint: psbt_dup.unsigned_tx.input[0].previous_output,
+            value: Sats(50_000),
+        }],
+        vec![OutputRef {
+            script: dest.script_pubkey().to_owned(),
+            value: Sats(40_000),
+        }],
+        Sats(10_000),
+    );
+    let r = Requester {
+        origin: origin(),
+        network: Network::LtcTest,
+    };
+    assert_eq!(
+        tl_wallet_core::sign_psbt(
+            cap_dup,
+            &r,
+            &a,
+            1,
+            psbt_dup,
+            &SignOptions {
+                finalize: true,
+                ..Default::default()
+            }
+        )
+        .unwrap_err(),
+        Error::InvalidPsbt("unsupported witness script")
+    );
+
+    // 2) Mismatched witness_script on an input we didn't sign (input 1) must fail finalization.
+    let valid_ws = bitcoin::script::Builder::new()
+        .push_int(1)
+        .push_key(&pk_b)
+        .push_int(1)
+        .push_opcode(bitcoin::opcodes::all::OP_CHECKMULTISIG)
+        .into_script();
+    let other_ws = bitcoin::script::Builder::new()
+        .push_int(1)
+        .push_key(&pk_a)
+        .push_int(1)
+        .push_opcode(bitcoin::opcodes::all::OP_CHECKMULTISIG)
+        .into_script();
+    let dummy_sig = bitcoin::ecdsa::Signature {
+        signature: Secp256k1::new().sign_ecdsa(
+            &Message::from_digest([0x22; 32]),
+            &bitcoin::secp256k1::SecretKey::from_slice(&[0x11; 32]).unwrap(),
+        ),
+        sighash_type: bitcoin::sighash::EcdsaSighashType::All,
+    };
+    let tx_2in = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![
+            bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: txid(12),
+                    vout: 0,
+                },
+                ..Default::default()
+            },
+            bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: txid(13),
+                    vout: 0,
+                },
+                ..Default::default()
+            },
+        ],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(90_000),
+            script_pubkey: dest.script_pubkey().to_owned(),
+        }],
+    };
+    let mut psbt_wrong_ws = bitcoin::psbt::Psbt::from_unsigned_tx(tx_2in.clone()).unwrap();
+    psbt_wrong_ws.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(50_000),
+        script_pubkey: a.receive_address().script_pubkey().to_owned(),
+    });
+    psbt_wrong_ws.inputs[1].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(50_000),
+        script_pubkey: bitcoin::ScriptBuf::new_p2wsh(&valid_ws.wscript_hash()),
+    });
+    // Attacker attaches `other_ws` (different hash!) + partial sig for pk_a on input 1.
+    psbt_wrong_ws.inputs[1].witness_script = Some(other_ws);
+    psbt_wrong_ws.inputs[1].partial_sigs.insert(pk_a, dummy_sig);
+    let cap_2in = |psbt: &bitcoin::psbt::Psbt| {
+        SigningCapability::for_transaction(
+            origin(),
+            a.id(),
+            100,
+            vec![
+                InputRef {
+                    outpoint: psbt.unsigned_tx.input[0].previous_output,
+                    value: Sats(50_000),
+                },
+                InputRef {
+                    outpoint: psbt.unsigned_tx.input[1].previous_output,
+                    value: Sats(50_000),
+                },
+            ],
+            vec![OutputRef {
+                script: dest.script_pubkey().to_owned(),
+                value: Sats(90_000),
+            }],
+            Sats(10_000),
+        )
+    };
+    assert_eq!(
+        tl_wallet_core::sign_psbt(
+            cap_2in(&psbt_wrong_ws),
+            &r,
+            &a,
+            1,
+            psbt_wrong_ws,
+            &SignOptions {
+                only_indices: Some(vec![0]),
+                finalize: true,
+                ..Default::default()
+            }
+        )
+        .unwrap_err(),
+        Error::InvalidPsbt("witness script does not match prevout script")
+    );
+
+    // 3) P2WPKH input with a partial signature for a different pubkey than script_pubkey.
+    let mut psbt_wrong_pk = bitcoin::psbt::Psbt::from_unsigned_tx(tx_2in).unwrap();
+    psbt_wrong_pk.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(50_000),
+        script_pubkey: a.receive_address().script_pubkey().to_owned(),
+    });
+    psbt_wrong_pk.inputs[1].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(50_000),
+        script_pubkey: b.receive_address().script_pubkey().to_owned(),
+    });
+    psbt_wrong_pk.inputs[1].partial_sigs.insert(pk_a, dummy_sig);
+    assert_eq!(
+        tl_wallet_core::sign_psbt(
+            cap_2in(&psbt_wrong_pk),
+            &r,
+            &a,
+            1,
+            psbt_wrong_pk,
+            &SignOptions {
+                only_indices: Some(vec![0]),
+                finalize: true,
+                ..Default::default()
+            }
+        )
+        .unwrap_err(),
+        Error::InvalidPsbt("partial signature pubkey does not match prevout script")
+    );
+}
+
+// R15: duplicate candidate outpoints with different values must still be rejected.
+#[test]
+fn r15_coin_selection_rejects_duplicate_outpoints_with_distinct_values() {
+    let a = account(Network::LtcTest);
+    let to = stranger(Network::LtcTest);
+    let utxos = [
+        utxo_for(&a, 1, 0, 100_000),
+        utxo_for(&a, 2, 0, 75_000),
+        utxo_for(&a, 1, 0, 50_000),
+    ];
+    assert_eq!(
+        build_payment(&a, &req(&to, 120_000, &utxos)).unwrap_err(),
+        Error::InvalidInput("duplicate outpoint")
+    );
+}

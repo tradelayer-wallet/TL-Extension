@@ -105,11 +105,11 @@ pub fn decrypt_cryptojs_passphrase(blob: &str, password: &str) -> Result<Secret,
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
         .map_err(|_| LegacyError::BadPadding)?
         .len();
-    let plain = buf[..n].to_vec();
-    if core::str::from_utf8(&plain).is_err() {
+    let plain = Secret::new(buf[..n].to_vec());
+    if plain.as_str().is_none() {
         return Err(LegacyError::NotUtf8);
     }
-    Ok(Secret::new(plain))
+    Ok(plain)
 }
 
 /// The AES key `DelegatedSigner` derives: `CryptoJS.PBKDF2(password, salt, {keySize: 8,

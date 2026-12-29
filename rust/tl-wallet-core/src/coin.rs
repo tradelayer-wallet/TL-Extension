@@ -115,8 +115,15 @@ pub fn select_largest_first(
         return Err(Error::InvalidAmount("amount must be positive"));
     }
     let sorted = sort_largest_first(utxos);
-    for w in sorted.windows(2) {
-        if w[0].outpoint() == w[1].outpoint() {
+    let mut outpoints: Vec<OutPoint> = sorted.iter().map(Utxo::outpoint).collect();
+    outpoints.sort_by(|a, b| {
+        a.txid
+            .as_raw_hash()
+            .cmp(b.txid.as_raw_hash())
+            .then_with(|| a.vout.cmp(&b.vout))
+    });
+    for w in outpoints.windows(2) {
+        if w[0] == w[1] {
             return Err(Error::InvalidInput("duplicate outpoint"));
         }
     }

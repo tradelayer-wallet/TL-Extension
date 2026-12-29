@@ -29,10 +29,17 @@ impl Origin {
         }
         let (host, port) = match authority.rsplit_once(':') {
             Some((h, p)) => {
-                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.len() > 5 {
+                if p.is_empty()
+                    || !p.bytes().all(|b| b.is_ascii_digit())
+                    || p.len() > 5
+                    || (p.len() > 1 && p.starts_with('0'))
+                {
                     return Err(BAD);
                 }
                 let port: u16 = p.parse().map_err(|_| BAD)?;
+                if port == 0 {
+                    return Err(BAD);
+                }
                 (h, Some(port))
             }
             None => (authority, None),
@@ -43,9 +50,15 @@ impl Origin {
             && !host.starts_with('.')
             && !host.ends_with('.')
             && !host.contains("..")
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            });
         if !valid_host {
             return Err(BAD);
         }

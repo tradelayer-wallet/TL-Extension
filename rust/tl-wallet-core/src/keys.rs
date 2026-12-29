@@ -44,8 +44,8 @@ impl ImportedMnemonic {
         if words.len() != LEGACY_WORD_COUNT {
             return Err(Error::InvalidMnemonic("expected exactly 12 words"));
         }
-        let mut cleaned = Vec::with_capacity(LEGACY_WORD_COUNT);
-        for w in words {
+        let mut joined = zeroize::Zeroizing::new(String::with_capacity(128));
+        for (i, w) in words.iter().enumerate() {
             let w = w.trim();
             if w.is_empty() {
                 return Err(Error::InvalidMnemonic("empty word box"));
@@ -53,9 +53,14 @@ impl ImportedMnemonic {
             if !w.is_ascii() || w.chars().any(char::is_whitespace) {
                 return Err(Error::InvalidMnemonic("word must be one ASCII token"));
             }
-            cleaned.push(w.to_ascii_lowercase());
+            if i > 0 {
+                joined.push(' ');
+            }
+            for ch in w.bytes() {
+                joined.push(ch.to_ascii_lowercase() as char);
+            }
         }
-        Self::parse_normalized(&cleaned.join(" "))
+        Self::parse_normalized(&joined)
     }
 
     /// Whitespace-separated phrase form of [`ImportedMnemonic::from_words`].
@@ -162,15 +167,23 @@ impl core::fmt::Debug for Account {
 }
 
 fn derive(secp: &Secp256k1<All>, seed: &[u8; 64], path: &str) -> Result<DerivedKey> {
-    let master = Xpriv::new_master(NetworkKind::Main, seed)
+    let mut master = Xpriv::new_master(NetworkKind::Main, seed)
         .map_err(|_| Error::InvalidMnemonic("seed rejected"))?;
-    let dp = DerivationPath::from_str(path).map_err(|_| Error::InvalidInput("derivation path"))?;
-    let child = master
-        .derive_priv(secp, &dp)
-        .map_err(|_| Error::InvalidInput("derivation failed"))?;
-    let public = PublicKey::from_secret_key(secp, &child.private_key);
+    let dp = match DerivationPath::from_str(path) {
+        Ok(dp) => dp,
+        Err(_) => {
+            master.private_key.non_secure_erase();
+            return Err(Error::InvalidInput("derivation path"));
+        }
+    };
+    let child_res = master.derive_priv(secp, &dp);
+    master.private_key.non_secure_erase();
+    let mut child = child_res.map_err(|_| Error::InvalidInput("derivation failed"))?;
+    let secret = child.private_key;
+    let public = PublicKey::from_secret_key(secp, &secret);
+    child.private_key.non_secure_erase();
     Ok(DerivedKey {
-        secret: child.private_key,
+        secret,
         public: CompressedPublicKey(public),
         path: path.to_string(),
     })
@@ -183,13 +196,13 @@ impl Account {
         change: ChangeMode,
     ) -> Result<Self> {
         let secp = Secp256k1::new();
-        let mut seed = m.to_seed();
+        let seed = zeroize::Zeroizing::new(m.to_seed());
         let receive = derive(&secp, &seed, &network.default_path());
         let internal = match change {
             ChangeMode::SameAsReceive => Ok(None),
             ChangeMode::InternalChain => derive(&secp, &seed, &network.internal_path()).map(Some),
         };
-        seed.fill(0);
+        drop(seed);
         Ok(Account {
             network,
             secp,

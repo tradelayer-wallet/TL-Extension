@@ -400,3 +400,55 @@ fn malformed_requests_are_typed_errors() {
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["code"], json!("BadRequest"));
 }
+
+#[test]
+fn sign_psbt_refuses_legacy_witness_utxo_only_input() {
+    let s = Shared::default();
+    assert!(ok(&call(
+        &s,
+        json!({"op": "create", "phrase": ABANDON, "password": "pw"})
+    )));
+    let u = call(
+        &s,
+        json!({"op": "unlock", "password": "pw", "network": "DOGETEST"}),
+    );
+    let addr = tl_wallet_core::Address::parse(
+        tl_wallet_core::Network::DogeTest,
+        u["address"].as_str().unwrap(),
+    )
+    .unwrap();
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: "11".repeat(32).parse().unwrap(),
+                vout: 0,
+            },
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_000),
+            script_pubkey: addr.script_pubkey().to_owned(),
+        }],
+    };
+    let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(tx).unwrap();
+    psbt.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(100_000),
+        script_pubkey: addr.script_pubkey().to_owned(),
+    });
+    let psbt_hex = tl_wallet_core::tx::psbt_to_hex(&psbt);
+    let r = call(
+        &s,
+        json!({
+            "op": "sign_psbt",
+            "password": "pw",
+            "network": "DOGETEST",
+            "origin": ORIGIN,
+            "psbt_hex": psbt_hex,
+            "now": 10
+        }),
+    );
+    assert_eq!(r["ok"], json!(false));
+    assert_eq!(r["code"], json!("InvalidPsbt"));
+}

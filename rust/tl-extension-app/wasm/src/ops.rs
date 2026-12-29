@@ -18,6 +18,7 @@ use tl_wallet_core::vault::{
     Kdf, Phase, Random, Secret, UnlockSource, VaultError, VaultManager, VaultStore,
 };
 use tl_wallet_core::{Address, Error, Network, Origin, Sats};
+use zeroize::{Zeroize, Zeroizing};
 
 /// The vault keeps one seed for every network; this is the "slot" label sealed into the header.
 pub const VAULT_SLOT: Network = Network::Ltc;
@@ -117,9 +118,26 @@ fn requester(req: &Value, network: Network) -> Res<Requester> {
     Ok(Requester { origin, network })
 }
 
+fn zeroize_json_strings(v: &mut Value) {
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(arr) => {
+            for item in arr {
+                zeroize_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                zeroize_json_strings(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Run one request. `now` is seconds on any monotonic clock the host chooses.
 pub fn handle<S: VaultStore, R: Random>(store: S, rng: R, request: &[u8]) -> Vec<u8> {
-    let out = match run(store, rng, request) {
+    let mut out = match run(store, rng, request) {
         Ok(mut v) => {
             if let Value::Object(m) = &mut v {
                 m.insert("ok".into(), Value::Bool(true));
@@ -128,30 +146,39 @@ pub fn handle<S: VaultStore, R: Random>(store: S, rng: R, request: &[u8]) -> Vec
         }
         Err(e) => json!({"ok": false, "code": e.code, "message": e.message}),
     };
-    serde_json::to_vec(&out).unwrap_or_else(|_| b"{\"ok\":false,\"code\":\"Encode\"}".to_vec())
+    let encoded =
+        serde_json::to_vec(&out).unwrap_or_else(|_| b"{\"ok\":false,\"code\":\"Encode\"}".to_vec());
+    zeroize_json_strings(&mut out);
+    encoded
 }
 
-fn run<S: VaultStore, R: Random>(store: S, mut rng: R, request: &[u8]) -> Res<Value> {
+fn run<S: VaultStore, R: Random>(store: S, rng: R, request: &[u8]) -> Res<Value> {
     if request.len() > MAX_REQUEST_BYTES {
         return Err(OpError::bad("request too large"));
     }
-    let req: Value =
+    let mut req: Value =
         serde_json::from_slice(request).map_err(|_| OpError::bad("request is not JSON"))?;
-    let op = str_field(&req, "op")?.to_string();
+    let res = dispatch(store, rng, &req);
+    zeroize_json_strings(&mut req);
+    res
+}
+
+fn dispatch<S: VaultStore, R: Random>(store: S, mut rng: R, req: &Value) -> Res<Value> {
+    let op = str_field(req, "op")?.to_string();
     if op == "generate_mnemonic" {
         return generate(&mut rng);
     }
     let mut mgr = VaultManager::new(store, rng, VAULT_SLOT, Kdf::DEFAULT)?;
     match op.as_str() {
         "status" => status(&mgr),
-        "create" => create(&mut mgr, &req),
-        "unlock" => unlock(&mut mgr, &req),
-        "check_password" => check_password(&mgr, &req),
-        "expose_seed" => expose_seed(&mgr, &req),
-        "change_password" => change_password(&mut mgr, &req),
-        "sign_message" => sign_message(&mgr, &req),
-        "sign_psbt" => sign_psbt(&mgr, &req),
-        "sign_payment" => sign_payment(&mgr, &req),
+        "create" => create(&mut mgr, req),
+        "unlock" => unlock(&mut mgr, req),
+        "check_password" => check_password(&mgr, req),
+        "expose_seed" => expose_seed(&mgr, req),
+        "change_password" => change_password(&mut mgr, req),
+        "sign_message" => sign_message(&mgr, req),
+        "sign_psbt" => sign_psbt(&mgr, req),
+        "sign_payment" => sign_payment(&mgr, req),
         other => Err(OpError::new("UnknownOp", format!("unknown op `{other}`"))),
     }
 }
@@ -177,10 +204,9 @@ fn status<S: VaultStore, R: Random>(mgr: &VaultManager<S, R>) -> Res<Value> {
 }
 
 fn generate<R: Random>(rng: &mut R) -> Res<Value> {
-    let mut entropy = [0u8; 16];
-    rng.fill(&mut entropy)?;
+    let mut entropy = Zeroizing::new([0u8; 16]);
+    rng.fill(&mut *entropy)?;
     let phrase = generate_mnemonic(&entropy)?;
-    entropy.fill(0);
     Ok(json!({ "phrase": phrase }))
 }
 

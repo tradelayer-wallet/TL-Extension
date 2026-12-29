@@ -203,15 +203,36 @@ fn prevout(psbt: &Psbt, i: usize) -> Result<TxOut> {
         if prev.compute_txid() != txin.previous_output.txid {
             return Err(Error::InvalidPsbt("non_witness_utxo txid mismatch"));
         }
-        return prev
+        let out = prev
             .output
             .get(txin.previous_output.vout as usize)
             .cloned()
-            .ok_or(Error::InvalidPsbt("non_witness_utxo vout"));
+            .ok_or(Error::InvalidPsbt("non_witness_utxo vout"))?;
+        if let Some(w) = &data.witness_utxo {
+            if *w != out {
+                return Err(Error::InvalidPsbt(
+                    "witness_utxo does not match non_witness_utxo",
+                ));
+            }
+        }
+        return Ok(out);
     }
-    data.witness_utxo
-        .clone()
-        .ok_or(Error::InvalidPsbt("input amount unknown"))
+    let w = data
+        .witness_utxo
+        .as_ref()
+        .ok_or(Error::InvalidPsbt("input amount unknown"))?;
+    let is_segwit = w.script_pubkey.is_witness_program()
+        || (w.script_pubkey.is_p2sh()
+            && data.redeem_script.as_ref().is_some_and(|r| {
+                r.is_witness_program()
+                    && ScriptBuf::new_p2sh(&r.script_hash()) == w.script_pubkey
+            }));
+    if !is_segwit {
+        return Err(Error::InvalidPsbt(
+            "non-segwit input requires non_witness_utxo",
+        ));
+    }
+    Ok(w.clone())
 }
 
 /// Inputs and outputs exactly as the PSBT presents them; the capability is checked against
@@ -328,6 +349,13 @@ pub fn summarize_psbt(psbt: &Psbt, network: Network, own: &[Address]) -> Result<
     if psbt.unsigned_tx.input.len() > MAX_PSBT_IO || psbt.unsigned_tx.output.len() > MAX_PSBT_IO {
         return Err(Error::InvalidPsbt("too many inputs or outputs"));
     }
+    let mut seen_outpoints = Vec::with_capacity(psbt.unsigned_tx.input.len());
+    for txin in &psbt.unsigned_tx.input {
+        if seen_outpoints.contains(&txin.previous_output) {
+            return Err(Error::InvalidPsbt("duplicate input"));
+        }
+        seen_outpoints.push(txin.previous_output);
+    }
     let mut inputs = Vec::new();
     let mut known_total = Some(Sats(0));
     for i in 0..psbt.unsigned_tx.input.len() {
@@ -420,7 +448,16 @@ pub(crate) fn parse_multisig(ws: &Script) -> Option<(usize, Vec<PublicKey>)> {
     let n;
     loop {
         match it.next()?.ok()? {
-            Instruction::PushBytes(b) => keys.push(PublicKey::from_slice(b.as_bytes()).ok()?),
+            Instruction::PushBytes(b) => {
+                if b.len() != 33 {
+                    return None;
+                }
+                let pk = PublicKey::from_slice(b.as_bytes()).ok()?;
+                if keys.contains(&pk) {
+                    return None;
+                }
+                keys.push(pk);
+            }
             Instruction::Op(op) => {
                 n = pushnum(op)?;
                 break;
@@ -431,7 +468,12 @@ pub(crate) fn parse_multisig(ws: &Script) -> Option<(usize, Vec<PublicKey>)> {
         Instruction::Op(op) if op == OP_CHECKMULTISIG => {}
         _ => return None,
     }
-    if it.next().is_some() || n != keys.len() || m == 0 || m > n {
+    if it.next().is_some()
+        || n != keys.len()
+        || m == 0
+        || m > n
+        || n > crate::provider::MAX_MULTISIG_KEYS
+    {
         return None;
     }
     Some((m, keys))
@@ -599,14 +641,43 @@ fn finalize_input(psbt: &mut Psbt, i: usize) -> Result<bool> {
     let spk = po.script_pubkey;
     let input = &mut psbt.inputs[i];
     if spk.is_p2wpkh() {
+        if input.partial_sigs.is_empty() {
+            return Ok(false);
+        }
+        if input.partial_sigs.len() != 1 {
+            return Err(Error::InvalidPsbt(
+                "expected one partial signature for p2wpkh",
+            ));
+        }
         let Some((pk, sig)) = input.partial_sigs.iter().next().map(|(k, v)| (*k, *v)) else {
             return Ok(false);
         };
+        let wpubkey_hash = pk
+            .wpubkey_hash()
+            .map_err(|_| Error::InvalidPsbt("p2wpkh pubkey must be compressed"))?;
+        if ScriptBuf::new_p2wpkh(&wpubkey_hash) != spk {
+            return Err(Error::InvalidPsbt(
+                "partial signature pubkey does not match prevout script",
+            ));
+        }
         input.final_script_witness = Some(Witness::p2wpkh(&sig, &pk.inner));
     } else if spk.is_p2pkh() {
+        if input.partial_sigs.is_empty() {
+            return Ok(false);
+        }
+        if input.partial_sigs.len() != 1 {
+            return Err(Error::InvalidPsbt(
+                "expected one partial signature for p2pkh",
+            ));
+        }
         let Some((pk, sig)) = input.partial_sigs.iter().next().map(|(k, v)| (*k, *v)) else {
             return Ok(false);
         };
+        if ScriptBuf::new_p2pkh(&pk.pubkey_hash()) != spk {
+            return Err(Error::InvalidPsbt(
+                "partial signature pubkey does not match prevout script",
+            ));
+        }
         let sig_bytes = sig.serialize();
         input.final_script_sig = Some(
             bitcoin::script::Builder::new()
@@ -618,6 +689,11 @@ fn finalize_input(psbt: &mut Psbt, i: usize) -> Result<bool> {
         let Some(ws) = input.witness_script.clone() else {
             return Ok(false);
         };
+        if ScriptBuf::new_p2wsh(&ws.wscript_hash()) != spk {
+            return Err(Error::InvalidPsbt(
+                "witness script does not match prevout script",
+            ));
+        }
         let Some((m, keys)) = parse_multisig(&ws) else {
             return Ok(false);
         };
